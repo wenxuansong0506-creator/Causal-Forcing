@@ -11,14 +11,14 @@ class NaiveConsistency(BaseModel):
         super().__init__(args, device)
         print(args)
         # Step 1: Initialize all models
-        self.generator = WanDiffusionWrapper(**getattr(args, "model_kwargs", {}), is_causal=args.is_causal)
+        self.generator = WanDiffusionWrapper(**self._model_kwargs(args), is_causal=args.is_causal)
         self.generator.model.requires_grad_(True)
         
         
-        self.generator_ema = WanDiffusionWrapper(**getattr(args, "model_kwargs", {}), is_causal=args.is_causal)
+        self.generator_ema = WanDiffusionWrapper(**self._model_kwargs(args), is_causal=args.is_causal)
         self.generator_ema.model.requires_grad_(False)
         
-        self.teacher = WanDiffusionWrapper(**getattr(args, "model_kwargs", {}), is_causal=True)
+        self.teacher = WanDiffusionWrapper(**self._model_kwargs(args), is_causal=True)
         self.teacher.model.requires_grad_(False)
         
         self.num_frame_per_block = getattr(args, "num_frame_per_block", 1)
@@ -64,13 +64,13 @@ class NaiveConsistency(BaseModel):
         self.pipeline.text_encoder = self.text_encoder
         
     def _initialize_models(self, args, device):
-        self.generator = WanDiffusionWrapper(**getattr(args, "model_kwargs", {}), is_causal=True)
+        self.generator = WanDiffusionWrapper(**self._model_kwargs(args), is_causal=True)
         self.generator.model.requires_grad_(True)
 
-        self.teacher = WanDiffusionWrapper(**getattr(args, "model_kwargs", {}), is_causal=True)
+        self.teacher = WanDiffusionWrapper(**self._model_kwargs(args), is_causal=True)
         self.teacher.model.requires_grad_(False)
 
-        self.generator_ema = WanDiffusionWrapper(**getattr(args, "model_kwargs", {}), is_causal=args.is_causal)
+        self.generator_ema = WanDiffusionWrapper(**self._model_kwargs(args), is_causal=args.is_causal)
         self.generator_ema.model.requires_grad_(False)
         
         self.text_encoder = WanTextEncoder()

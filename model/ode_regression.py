@@ -17,7 +17,7 @@ class ODERegression(BaseModel):
         """
         super().__init__(args, device)
         # Step 1: Initialize all models
-        self.generator = WanDiffusionWrapper(**getattr(args, "model_kwargs", {}), is_causal=True)
+        self.generator = WanDiffusionWrapper(**self._model_kwargs(args), is_causal=True)
         self.generator.model.requires_grad_(True)
         if getattr(args, "generator_ckpt", False):
             print(f"Loading pretrained generator from {args.generator_ckpt}")
@@ -43,7 +43,7 @@ class ODERegression(BaseModel):
         
 
     def _initialize_models(self, args, device):
-        self.generator = WanDiffusionWrapper(**getattr(args, "model_kwargs", {}), is_causal=True)
+        self.generator = WanDiffusionWrapper(**self._model_kwargs(args), is_causal=True)
         self.generator.model.requires_grad_(True)
 
         self.text_encoder = WanTextEncoder()

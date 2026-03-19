@@ -2,7 +2,7 @@ import gc
 import logging
 from utils.dataset import cycle
 from utils.dataset import LatentLMDBDataset
-from utils.distributed import EMA_FSDP, fsdp_wrap, fsdp_state_dict, launch_distributed_job
+from utils.distributed import EMA_FSDP, fsdp_wrap, fsdp_state_dict, initialize_sequence_parallel, launch_distributed_job
 from utils.misc import (
     set_seed,
     merge_dict_list
@@ -27,6 +27,7 @@ class Trainer:
         torch.backends.cudnn.allow_tf32 = True
 
         launch_distributed_job()
+        initialize_sequence_parallel(getattr(config, "ulysses_sequence_parallel_size", 1) if getattr(config, "use_ulysses", False) else 1)
         global_rank = dist.get_rank()
         self.world_size = dist.get_world_size()
 
@@ -60,37 +61,49 @@ class Trainer:
         # Step 2: Initialize the model and optimizer
         self.model = NaiveConsistency(config, device=self.device)
 
-        self.model.generator = fsdp_wrap(
-            self.model.generator,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.generator_fsdp_wrap_strategy,
-            cpu_offload=True
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.generator = fsdp_wrap(
+                self.model.generator,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.generator_fsdp_wrap_strategy,
+                cpu_offload=True
+            )
+        else:
+            self.model.generator = self.model.generator.to(self.device)
         
-        self.model.generator_ema = fsdp_wrap(
-            self.model.generator_ema,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.generator_fsdp_wrap_strategy,
-            cpu_offload=True
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.generator_ema = fsdp_wrap(
+                self.model.generator_ema,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.generator_fsdp_wrap_strategy,
+                cpu_offload=True
+            )
+        else:
+            self.model.generator_ema = self.model.generator_ema.to(self.device)
 
-        self.model.teacher = fsdp_wrap(
-            self.model.teacher,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.real_score_fsdp_wrap_strategy,
-            cpu_offload=True
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.teacher = fsdp_wrap(
+                self.model.teacher,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.real_score_fsdp_wrap_strategy,
+                cpu_offload=True
+            )
+        else:
+            self.model.teacher = self.model.teacher.to(self.device)
 
-        self.model.text_encoder = fsdp_wrap(
-            self.model.text_encoder,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.text_encoder_fsdp_wrap_strategy,
-            cpu_offload=True
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.text_encoder = fsdp_wrap(
+                self.model.text_encoder,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.text_encoder_fsdp_wrap_strategy,
+                cpu_offload=True
+            )
+        else:
+            self.model.text_encoder = self.model.text_encoder.to(self.device)
 
         
         self.generator_optimizer = torch.optim.AdamW(

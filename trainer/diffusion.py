@@ -11,7 +11,7 @@ import wandb
 import time
 import os
 import math
-from utils.distributed import EMA_FSDP, barrier, fsdp_wrap, fsdp_state_dict, launch_distributed_job
+from utils.distributed import EMA_FSDP, barrier, fsdp_wrap, fsdp_state_dict, initialize_sequence_parallel, launch_distributed_job
 from pipeline import (
     CausalDiffusionInferencePipeline,
     CausalInferencePipeline,
@@ -27,6 +27,7 @@ class Trainer:
         torch.backends.cudnn.allow_tf32 = True
 
         launch_distributed_job()
+        initialize_sequence_parallel(getattr(config, "ulysses_sequence_parallel_size", 1) if getattr(config, "use_ulysses", False) else 1)
         global_rank = dist.get_rank()
 
         self.dtype = torch.bfloat16 if config.mixed_precision else torch.float32
@@ -58,19 +59,25 @@ class Trainer:
 
         # Step 2: Initialize the model and optimizer
         self.model = CausalDiffusion(config, device=self.device)
-        self.model.generator = fsdp_wrap(
-            self.model.generator,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.generator_fsdp_wrap_strategy
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.generator = fsdp_wrap(
+                self.model.generator,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.generator_fsdp_wrap_strategy
+            )
+        else:
+            self.model.generator = self.model.generator.to(self.device)
 
-        self.model.text_encoder = fsdp_wrap(
-            self.model.text_encoder,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.text_encoder_fsdp_wrap_strategy
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.text_encoder = fsdp_wrap(
+                self.model.text_encoder,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.text_encoder_fsdp_wrap_strategy
+            )
+        else:
+            self.model.text_encoder = self.model.text_encoder.to(self.device)
 
         if not config.no_visualize or config.load_raw_video:
             self.model.vae = self.model.vae.to(

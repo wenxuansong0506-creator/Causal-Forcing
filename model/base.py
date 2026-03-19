@@ -23,18 +23,25 @@ class BaseModel(nn.Module):
                 timesteps = torch.cat((self.scheduler.timesteps.cpu(), torch.tensor([0], dtype=torch.float32))).to(self.device)
                 self.denoising_step_list = timesteps[1000 - self.denoising_step_list]
                 
+    def _model_kwargs(self, args):
+        model_kwargs = dict(getattr(args, "model_kwargs", {}))
+        model_kwargs.setdefault("fsdp", False)
+        model_kwargs.setdefault("use_ulysses", getattr(args, "use_ulysses", False))
+        model_kwargs.setdefault("device_id", torch.cuda.current_device() if torch.cuda.is_available() else None)
+        return model_kwargs
+
     def _initialize_models(self, args, device):
         
         self.real_model_name = getattr(args, "real_name", "Wan2.1-T2V-1.3B")
         self.fake_model_name = getattr(args, "fake_name", "Wan2.1-T2V-1.3B")
         self.iscausal = getattr(args, "causal", True)
-        self.generator = WanDiffusionWrapper(**getattr(args, "model_kwargs", {}), is_causal=self.iscausal)
+        self.generator = WanDiffusionWrapper(**self._model_kwargs(args), is_causal=self.iscausal)
         self.generator.model.requires_grad_(True)
 
-        self.real_score = WanDiffusionWrapper(model_name=self.real_model_name, is_causal=False)
+        self.real_score = WanDiffusionWrapper(model_name=self.real_model_name, is_causal=False, use_ulysses=getattr(args, "use_ulysses", False), device_id=torch.cuda.current_device() if torch.cuda.is_available() else None)
         self.real_score.model.requires_grad_(False)
 
-        self.fake_score = WanDiffusionWrapper(model_name=self.fake_model_name, is_causal=False)
+        self.fake_score = WanDiffusionWrapper(model_name=self.fake_model_name, is_causal=False, use_ulysses=getattr(args, "use_ulysses", False), device_id=torch.cuda.current_device() if torch.cuda.is_available() else None)
         self.fake_score.model.requires_grad_(True)
 
         self.text_encoder = WanTextEncoder()

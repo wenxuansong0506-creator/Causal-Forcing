@@ -2,7 +2,7 @@ import gc
 import logging
 from utils.dataset import cycle
 from utils.dataset import TextDataset
-from utils.distributed import EMA_FSDP, fsdp_wrap, fsdp_state_dict, launch_distributed_job
+from utils.distributed import EMA_FSDP, fsdp_wrap, fsdp_state_dict, initialize_sequence_parallel, launch_distributed_job
 from utils.misc import set_seed
 import torch.distributed as dist
 from omegaconf import OmegaConf
@@ -23,6 +23,7 @@ class Trainer:
         torch.backends.cudnn.allow_tf32 = True
 
         launch_distributed_job()
+        initialize_sequence_parallel(getattr(config, "ulysses_sequence_parallel_size", 1) if getattr(config, "use_ulysses", False) else 1)
         global_rank = dist.get_rank()
         self.world_size = dist.get_world_size()
 
@@ -62,37 +63,49 @@ class Trainer:
         # Save pretrained model state_dicts to CPU
         self.fake_score_state_dict_cpu = self.model.fake_score.state_dict()
 
-        self.model.generator = fsdp_wrap(
-            self.model.generator,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.generator_fsdp_wrap_strategy,
-            cpu_offload=False
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.generator = fsdp_wrap(
+                self.model.generator,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.generator_fsdp_wrap_strategy,
+                cpu_offload=False
+            )
+        else:
+            self.model.generator = self.model.generator.to(self.device)
 
-        self.model.real_score = fsdp_wrap(
-            self.model.real_score,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.real_score_fsdp_wrap_strategy,
-            cpu_offload=False
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.real_score = fsdp_wrap(
+                self.model.real_score,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.real_score_fsdp_wrap_strategy,
+                cpu_offload=False
+            )
+        else:
+            self.model.real_score = self.model.real_score.to(self.device)
 
-        self.model.fake_score = fsdp_wrap(
-            self.model.fake_score,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.fake_score_fsdp_wrap_strategy,
-            cpu_offload=False
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.fake_score = fsdp_wrap(
+                self.model.fake_score,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.fake_score_fsdp_wrap_strategy,
+                cpu_offload=False
+            )
+        else:
+            self.model.fake_score = self.model.fake_score.to(self.device)
 
-        self.model.text_encoder = fsdp_wrap(
-            self.model.text_encoder,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.text_encoder_fsdp_wrap_strategy,
-            cpu_offload=getattr(config, "text_encoder_cpu_offload", False)
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.text_encoder = fsdp_wrap(
+                self.model.text_encoder,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.text_encoder_fsdp_wrap_strategy,
+                cpu_offload=getattr(config, "text_encoder_cpu_offload", False)
+            )
+        else:
+            self.model.text_encoder = self.model.text_encoder.to(self.device)
 
         if not config.no_visualize or config.load_raw_video:
             self.model.vae = self.model.vae.to(

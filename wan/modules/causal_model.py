@@ -500,6 +500,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         self.gradient_checkpointing = False
 
         self.block_mask = None
+        self.use_sequence_parallel = False
 
         self.num_frame_per_block = 1
         self.independent_first_frame = False
@@ -754,6 +755,10 @@ class CausalWanModel(ModelMixin, ConfigMixin):
 
         if self.model_type == 'i2v':
             assert clip_fea is not None and y is not None
+        if self.use_sequence_parallel:
+            raise NotImplementedError(
+                "Sequence parallel inference is not implemented for CausalWanModel yet; the KV-cache path needs a dedicated SP kernel."
+            )
         # params
         device = self.patch_embedding.weight.device
         if self.freqs.device != device:
@@ -879,6 +884,10 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         """
         if self.model_type == 'i2v':
             assert clip_fea is not None and y is not None
+        if self.use_sequence_parallel:
+            raise NotImplementedError(
+                "Sequence parallel training is not implemented for CausalWanModel yet; the causal block-mask attention path needs a dedicated SP kernel."
+            )
         # params
         device = self.patch_embedding.weight.device
         if self.freqs.device != device:
@@ -1039,6 +1048,9 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             u = u.reshape(c, *[i * j for i, j in zip(v, self.patch_size)])
             out.append(u)
         return out
+
+    def enable_sequence_parallel(self):
+        self.use_sequence_parallel = True
 
     def init_weights(self):
         r"""

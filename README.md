@@ -349,3 +349,9 @@ If you find the method useful, please cite
   year={2026}
 }
 ```
+
+
+## Distributed training notes
+
+- `use_fsdp: true` keeps the existing FSDP wrapping enabled for the generator / text encoder / critics during training.
+- `use_ulysses: true` enables Ulysses sequence parallel initialization when `xfuser` is installed and `ulysses_sequence_parallel_size > 1`. In the current codebase this is only wired for the non-causal WAN transformer path; enabling it for the causal generator will raise a `NotImplementedError`.

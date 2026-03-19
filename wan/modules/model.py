@@ -2,6 +2,7 @@
 import math
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
@@ -10,6 +11,78 @@ from einops import repeat
 from .attention import flash_attention
 
 __all__ = ['WanModel']
+
+
+def _get_sequence_parallel_state():
+    try:
+        from xfuser.core.distributed import (
+            get_sequence_parallel_rank,
+            get_sequence_parallel_world_size,
+            get_sp_group,
+        )
+    except ImportError:
+        return None, 0, 1
+
+    if not dist.is_available() or not dist.is_initialized():
+        return None, 0, 1
+
+    return (
+        get_sp_group(),
+        get_sequence_parallel_rank(),
+        get_sequence_parallel_world_size(),
+    )
+
+
+def _pad_freqs_for_sp(original_tensor, target_len):
+    seq_len, s1, s2 = original_tensor.shape
+    if target_len <= seq_len:
+        return original_tensor
+    padding_tensor = torch.ones(
+        target_len - seq_len,
+        s1,
+        s2,
+        dtype=original_tensor.dtype,
+        device=original_tensor.device,
+    )
+    return torch.cat([original_tensor, padding_tensor], dim=0)
+
+
+def _rope_apply_sequence_parallel(x, grid_sizes, freqs):
+    sp_group, sp_rank, sp_world_size = _get_sequence_parallel_state()
+    if sp_world_size == 1:
+        return rope_apply(x, grid_sizes, freqs)
+
+    n, c = x.size(2), x.size(3) // 2
+    freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+
+    output = []
+    for i, (f, h, w) in enumerate(grid_sizes.tolist()):
+        seq_len = f * h * w
+        x_i = torch.view_as_complex(x[i, :x.size(1)].to(torch.float64).reshape(x.size(1), n, -1, 2))
+        freqs_i = torch.cat([
+            freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+            freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+            freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+        ], dim=-1).reshape(seq_len, 1, -1)
+        freqs_i = _pad_freqs_for_sp(freqs_i, x.size(1) * sp_world_size)
+        freqs_i = freqs_i[(sp_rank * x.size(1)):((sp_rank + 1) * x.size(1))]
+        x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
+        output.append(x_i)
+    return torch.stack(output).type_as(x)
+
+
+def _split_sequence_parallel_tensor(x):
+    _, sp_rank, sp_world_size = _get_sequence_parallel_state()
+    if sp_world_size == 1:
+        return x
+    return torch.chunk(x, sp_world_size, dim=1)[sp_rank].contiguous()
+
+
+def _gather_sequence_parallel_tensor(x):
+    sp_group, _, sp_world_size = _get_sequence_parallel_state()
+    if sp_world_size == 1:
+        return x
+    return sp_group.all_gather(x, dim=1)
 
 
 def sinusoidal_embedding_1d(dim, position):
@@ -143,12 +216,28 @@ class WanSelfAttention(nn.Module):
 
         q, k, v = qkv_fn(x)
 
-        x = flash_attention(
-            q=rope_apply(q, grid_sizes, freqs),
-            k=rope_apply(k, grid_sizes, freqs),
-            v=v,
-            k_lens=seq_lens,
-            window_size=self.window_size)
+        if getattr(self, "use_sequence_parallel", False):
+            try:
+                from xfuser.core.long_ctx_attention import xFuserLongContextAttention
+            except ImportError as exc:
+                raise ImportError(
+                    "Sequence parallel WAN attention requires the optional `xfuser` package."
+                ) from exc
+
+            x = xFuserLongContextAttention()(
+                None,
+                query=_rope_apply_sequence_parallel(q, grid_sizes, freqs),
+                key=_rope_apply_sequence_parallel(k, grid_sizes, freqs),
+                value=v,
+                window_size=self.window_size,
+            )
+        else:
+            x = flash_attention(
+                q=rope_apply(q, grid_sizes, freqs),
+                k=rope_apply(k, grid_sizes, freqs),
+                v=v,
+                k_lens=seq_lens,
+                window_size=self.window_size)
 
         # output
         x = x.flatten(2)
@@ -619,6 +708,12 @@ class WanModel(ModelMixin, ConfigMixin):
         self.init_weights()
 
         self.gradient_checkpointing = False
+        self.use_sequence_parallel = False
+
+    def enable_sequence_parallel(self):
+        self.use_sequence_parallel = True
+        for block in self.blocks:
+            block.self_attn.use_sequence_parallel = True
 
     def _set_gradient_checkpointing(self, module, value=False):
         self.gradient_checkpointing = value
@@ -691,6 +786,14 @@ class WanModel(ModelMixin, ConfigMixin):
                       dim=1) for u in x
         ])
 
+        if self.use_sequence_parallel:
+            sp_group, _, sp_world_size = _get_sequence_parallel_state()
+            if sp_world_size == 1 or sp_group is None:
+                raise RuntimeError("Sequence parallelism was enabled on WanModel, but no sequence-parallel process group is initialized.")
+            if x.shape[1] % sp_world_size != 0:
+                raise ValueError(f"Sequence length {x.shape[1]} must be divisible by the sequence parallel world size {sp_world_size}.")
+            x = _split_sequence_parallel_tensor(x)
+
         # time embeddings
         # with amp.autocast(dtype=torch.float32):
         e = self.time_embedding(
@@ -749,7 +852,8 @@ class WanModel(ModelMixin, ConfigMixin):
 
             if classify_mode and ii in [13, 21, 29]:
                 gan_token = registers[:, gan_idx: gan_idx + 1]
-                final_x.append(gan_ca_blocks[gan_idx](x, gan_token))
+                gan_input = _gather_sequence_parallel_tensor(x) if self.use_sequence_parallel else x
+                final_x.append(gan_ca_blocks[gan_idx](gan_input, gan_token))
                 gan_idx += 1
 
         if classify_mode:
@@ -761,6 +865,9 @@ class WanModel(ModelMixin, ConfigMixin):
 
         # head
         x = self.head(x, e)
+
+        if self.use_sequence_parallel:
+            x = _gather_sequence_parallel_tensor(x)
 
         # unpatchify
         x = self.unpatchify(x, grid_sizes)
@@ -823,6 +930,14 @@ class WanModel(ModelMixin, ConfigMixin):
             torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))],
                       dim=1) for u in x
         ])
+
+        if self.use_sequence_parallel:
+            sp_group, _, sp_world_size = _get_sequence_parallel_state()
+            if sp_world_size == 1 or sp_group is None:
+                raise RuntimeError("Sequence parallelism was enabled on WanModel, but no sequence-parallel process group is initialized.")
+            if x.shape[1] % sp_world_size != 0:
+                raise ValueError(f"Sequence length {x.shape[1]} must be divisible by the sequence parallel world size {sp_world_size}.")
+            x = _split_sequence_parallel_tensor(x)
 
         # time embeddings
         # with amp.autocast(dtype=torch.float32):

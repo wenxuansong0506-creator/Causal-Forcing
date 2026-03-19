@@ -1,12 +1,52 @@
 from datetime import timedelta
 from functools import partial
 import os
+
 import torch
 import torch.distributed as dist
 from torch.distributed.fsdp import FullStateDictConfig, FullyShardedDataParallel as FSDP, MixedPrecision, ShardingStrategy, StateDictType
 from torch.distributed.fsdp.api import CPUOffload
 from torch.distributed.fsdp.wrap import size_based_auto_wrap_policy, transformer_auto_wrap_policy
 
+
+
+
+def initialize_sequence_parallel(sequence_parallel_size: int = 1):
+    if sequence_parallel_size <= 1:
+        return 1
+    if not dist.is_initialized():
+        raise RuntimeError("Sequence parallelism requires torch.distributed to be initialized first.")
+
+    try:
+        from xfuser.core.distributed import (
+            get_sequence_parallel_world_size,
+            init_distributed_environment,
+            initialize_model_parallel,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "Ulysses sequence parallelism requires the optional `xfuser` package to be installed."
+        ) from exc
+
+    if get_sequence_parallel_world_size() > 1:
+        return get_sequence_parallel_world_size()
+
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    if world_size % sequence_parallel_size != 0:
+        raise ValueError(
+            f"WORLD_SIZE ({world_size}) must be divisible by ulysses_sequence_parallel_size ({sequence_parallel_size})."
+        )
+
+    local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    init_distributed_environment(
+        rank=rank,
+        world_size=world_size,
+        local_rank=local_rank,
+        backend=dist.get_backend(),
+    )
+    initialize_model_parallel(sequence_parallel_degree=sequence_parallel_size)
+    return get_sequence_parallel_world_size()
 
 def fsdp_state_dict(model):
     fsdp_fullstate_save_policy = FullStateDictConfig(

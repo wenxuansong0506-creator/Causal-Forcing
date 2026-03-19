@@ -26,6 +26,7 @@ class Trainer:
         torch.backends.cudnn.allow_tf32 = True
 
         launch_distributed_job()
+        initialize_sequence_parallel(getattr(config, "ulysses_sequence_parallel_size", 1) if getattr(config, "use_ulysses", False) else 1)
         global_rank = dist.get_rank()
         self.world_size = dist.get_world_size()
 
@@ -60,19 +61,25 @@ class Trainer:
         assert config.trainer == "ode", "Only ODE loss is supported for ODE training"
         self.model = ODERegression(config, device=self.device)
 
-        self.model.generator = fsdp_wrap(
-            self.model.generator,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.generator_fsdp_wrap_strategy
-        )
-        self.model.text_encoder = fsdp_wrap(
-            self.model.text_encoder,
-            sharding_strategy=config.sharding_strategy,
-            mixed_precision=config.mixed_precision,
-            wrap_strategy=config.text_encoder_fsdp_wrap_strategy,
-            cpu_offload=getattr(config, "text_encoder_cpu_offload", False)
-        )
+        if getattr(config, "use_fsdp", True):
+            self.model.generator = fsdp_wrap(
+                self.model.generator,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.generator_fsdp_wrap_strategy
+            )
+        else:
+            self.model.generator = self.model.generator.to(self.device)
+        if getattr(config, "use_fsdp", True):
+            self.model.text_encoder = fsdp_wrap(
+                self.model.text_encoder,
+                sharding_strategy=config.sharding_strategy,
+                mixed_precision=config.mixed_precision,
+                wrap_strategy=config.text_encoder_fsdp_wrap_strategy,
+                cpu_offload=getattr(config, "text_encoder_cpu_offload", False)
+            )
+        else:
+            self.model.text_encoder = self.model.text_encoder.to(self.device)
 
         if not config.no_visualize or config.load_raw_video:
             self.model.vae = self.model.vae.to(

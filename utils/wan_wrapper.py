@@ -1,4 +1,4 @@
-import types
+from functools import partial
 from typing import List, Optional
 import torch
 from torch import nn
@@ -9,10 +9,11 @@ from wan.modules.model import WanModel, RegisterTokens, GanAttentionBlock
 from wan.modules.vae import _video_vae
 from wan.modules.t5 import umt5_xxl
 from wan.modules.causal_model import CausalWanModel
+from wan.distributed.fsdp import shard_model
 
 
 class WanTextEncoder(torch.nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, fsdp: bool = False, device_id: Optional[int] = None) -> None:
         super().__init__()
 
         self.text_encoder = umt5_xxl(
@@ -25,6 +26,10 @@ class WanTextEncoder(torch.nn.Module):
             torch.load("wan_models/Wan2.1-T2V-1.3B/models_t5_umt5-xxl-enc-bf16.pth",
                        map_location='cpu', weights_only=False)
         )
+        if fsdp:
+            if device_id is None:
+                device_id = torch.cuda.current_device()
+            self.text_encoder = partial(shard_model, device_id=device_id)(self.text_encoder)
 
         self.tokenizer = HuggingfaceTokenizer(
             name="wan_models/Wan2.1-T2V-1.3B/google/umt5-xxl/", seq_len=512, clean='whitespace')
@@ -119,7 +124,10 @@ class WanDiffusionWrapper(torch.nn.Module):
             timestep_shift=8.0,
             is_causal=False,
             local_attn_size=-1,
-            sink_size=0
+            sink_size=0,
+            fsdp: bool = False,
+            use_ulysses: bool = False,
+            device_id: Optional[int] = None,
     ):
         super().__init__()
 
@@ -129,6 +137,14 @@ class WanDiffusionWrapper(torch.nn.Module):
         else:
             self.model = WanModel.from_pretrained(f"wan_models/{model_name}/")
         self.model.eval()
+
+        if use_ulysses:
+            self._enable_ulysses_sequence_parallel(is_causal=is_causal)
+
+        if fsdp:
+            if device_id is None:
+                device_id = torch.cuda.current_device()
+            self.model = partial(shard_model, device_id=device_id)(self.model)
 
         # For non-causal diffusion, all frames share the same timestep
         self.uniform_timestep = not is_causal
@@ -140,6 +156,20 @@ class WanDiffusionWrapper(torch.nn.Module):
 
         self.seq_len = 32760  # [1, 21, 16, 60, 104]
         self.post_init()
+
+
+    def _enable_ulysses_sequence_parallel(self, is_causal: bool) -> None:
+        try:
+            from xfuser.core.distributed import get_sequence_parallel_world_size
+        except ImportError as exc:
+            raise ImportError(
+                "Ulysses sequence parallelism requires the optional `xfuser` package to be installed."
+            ) from exc
+
+        self.model.enable_sequence_parallel()
+
+        sp_size = get_sequence_parallel_world_size()
+        self.seq_len = ((self.seq_len + sp_size - 1) // sp_size) * sp_size
 
     def enable_gradient_checkpointing(self) -> None:
         self.model.enable_gradient_checkpointing()
